@@ -1,0 +1,20 @@
+{
+  "name": "pi-anthropic-oauth",
+  "version": "1.0.0",
+  "description": "Anthropic OAuth provider for pi with automatic API key rotation",
+  "main": "index.ts",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/L0ndra/pi-anthropic-oauth.git"
+  },
+  "keywords": ["pi", "anthropic", "oauth", "claude", "key-rotation"],
+  "files": ["*.ts", "README.md", "LICENSE"],
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.52.0"
+  },
+  "peerDependencies": {
+    "@mariozechner/pi-coding-agent": "*",
+    "@mariozechner/pi-ai": "*"
+  }
+}
