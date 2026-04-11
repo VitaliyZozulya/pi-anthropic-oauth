@@ -50,5 +50,9 @@ function sanitizeSystemText(text: string): string {
     return !PI_REMOVAL_ANCHORS.some((anchor) => paragraph.includes(anchor));
   });
 
-  return filtered.join("\n\n").trim();
+  return filtered
+    .join("\n\n")
+    .replace(/\bpi\b/g, "PI")
+    .replace(/\bPi\b/g, "PI")
+    .trim();
 }
