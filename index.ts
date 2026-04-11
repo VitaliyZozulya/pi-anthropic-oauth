@@ -12,7 +12,7 @@ const MODELS = [
     reasoning: true,
     input: ["text", "image"] as ("text" | "image")[],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 200000,
+    contextWindow: 1000000,
     maxTokens: 128000,
   },
   {
@@ -67,15 +67,20 @@ export function registerAnthropicOAuthProvider(
 
 // --- Key Rotation ---
 //
-// Reads keys from ~/.pi/agent/key-rotation.json: { "keys": ["sk-ant-oat-...", ...] }
-// On rate-limit errors during agent_end, rotates to the next token by re-registering
-// the full Anthropic OAuth provider with an Authorization header override. Pi's retry
-// logic fires AFTER extension agent_end handlers, so the rotated token is used on the
-// next retry attempt.
+// Reads credentials from ~/.pi/agent/key-rotation.json:
+//   { "credentials": [{ "access": "sk-ant-oat-...", "refresh": "...", "expires": 123 }, ...] }
+//
+// On rate-limit errors during agent_end, rotates to the next credential by
+// re-registering the Anthropic OAuth provider with an Authorization header override.
+// Pi's retry logic fires AFTER extension agent_end handlers, so the rotated token
+// is used on the next retry attempt.
+//
+// Credentials are auto-refreshed when expired — the refresh token is stored alongside
+// the access token so the pool stays alive across sessions.
 //
 // Commands:
-//   /key-add   — capture current Anthropic OAuth token from auth.json into the pool
-//   /key-reset — reset rotation back to key 1
+//   /key-add   — capture current Anthropic OAuth credentials from auth.json into the pool
+//   /key-reset — reset rotation back to credential 1
 //
 // Config file must be chmod 600 (same security model as auth.json).
 
@@ -90,8 +95,15 @@ const AUTH_PATH = join(AGENT_DIR, "auth.json");
 const RATE_LIMIT_RE = /overloaded|rate.?limit|429|too many requests|provider.?returned.?error/i;
 const AUTH_ERROR_RE = /invalid x-api-key|authentication_error|\b401\b|unauthorized|invalid api key/i;
 
+interface PoolCredential {
+  access: string;
+  refresh: string;
+  expires: number;
+  [key: string]: unknown;
+}
+
 interface KeyRotationConfig {
-  keys: string[];
+  credentials: PoolCredential[];
 }
 
 function readJsonFile(filePath: string): unknown {
@@ -111,18 +123,32 @@ function warnIfInsecure(filePath: string): void {
   } catch {}
 }
 
-/** Read keys from config file. Returns all valid keys regardless of count. */
-function readConfigKeys(): string[] {
+function isPoolCredential(value: unknown): value is PoolCredential {
+  if (!value || typeof value !== "object") return false;
+  const cred = value as Record<string, unknown>;
+  return (
+    typeof cred.access === "string" && cred.access.trim().length > 0 &&
+    typeof cred.refresh === "string" && cred.refresh.trim().length > 0 &&
+    typeof cred.expires === "number"
+  );
+}
+
+/** Read credentials from config file. Legacy { keys: [] } config is ignored. */
+function readConfigCredentials(): PoolCredential[] {
   const raw = readJsonFile(CONFIG_PATH);
   if (!raw || typeof raw !== "object") return [];
   warnIfInsecure(CONFIG_PATH);
 
   const obj = raw as Record<string, unknown>;
-  if (!Array.isArray(obj.keys)) return [];
+  if (Array.isArray(obj.credentials)) {
+    return obj.credentials.filter(isPoolCredential);
+  }
 
-  return obj.keys.filter(
-    (k): k is string => typeof k === "string" && k.trim().length > 0
-  );
+  if (Array.isArray(obj.keys) && obj.keys.length > 0) {
+    console.warn("[key-rotation] Legacy key-rotation.json format detected. Re-add keys with /key-add so refresh tokens are stored.");
+  }
+
+  return [];
 }
 
 function saveConfig(config: KeyRotationConfig): void {
@@ -131,15 +157,45 @@ function saveConfig(config: KeyRotationConfig): void {
   chmodSync(CONFIG_PATH, 0o600);
 }
 
-function readAnthropicAccessToken(): string | null {
+function readAnthropicCredential(): PoolCredential | null {
   const raw = readJsonFile(AUTH_PATH);
   if (!raw || typeof raw !== "object") return null;
   const auth = raw as Record<string, unknown>;
   const anthropic = auth.anthropic;
   if (!anthropic || typeof anthropic !== "object") return null;
   const cred = anthropic as Record<string, unknown>;
-  if (cred.type !== "oauth" || typeof cred.access !== "string") return null;
-  return cred.access;
+  if (cred.type !== "oauth") return null;
+
+  const candidate: PoolCredential = {
+    access: typeof cred.access === "string" ? cred.access : "",
+    refresh: typeof cred.refresh === "string" ? cred.refresh : "",
+    expires: typeof cred.expires === "number" ? cred.expires : 0,
+  };
+
+  return isPoolCredential(candidate) ? candidate : null;
+}
+
+async function ensureFreshCredential(
+  credentials: PoolCredential[],
+  index: number,
+): Promise<PoolCredential | null> {
+  const credential = credentials[index];
+  if (!credential) return null;
+  if (Date.now() < credential.expires) return credential;
+
+  try {
+    const refreshed = await refreshAnthropicToken(credential);
+    const updated: PoolCredential = {
+      access: refreshed.access,
+      refresh: refreshed.refresh,
+      expires: refreshed.expires,
+    };
+    credentials[index] = updated;
+    saveConfig({ credentials });
+    return updated;
+  } catch {
+    return null;
+  }
 }
 
 function findLastAssistant(messages: AgentEndEvent["messages"]): {
@@ -164,107 +220,135 @@ export default function (pi: ExtensionAPI) {
 
   // --- Key Rotation State ---
 
-  let keys: string[] = [];
+  let credentials: PoolCredential[] = [];
   let currentIndex = 0;
   let rotated = false;
 
   function updateStatus(ctx: { ui: { setStatus(key: string, text: string | undefined): void } }) {
-    if (keys.length < 2) {
+    if (credentials.length < 2) {
       ctx.ui.setStatus(STATUS_KEY, undefined);
       return;
     }
     const suffix = rotated ? " (rotated)" : "";
-    ctx.ui.setStatus(STATUS_KEY, `🔑 ${currentIndex + 1}/${keys.length}${suffix}`);
+    ctx.ui.setStatus(STATUS_KEY, `🔑 ${currentIndex + 1}/${credentials.length}${suffix}`);
   }
 
   function makeAuthOverrideHeaders(token: string): Record<string, string> {
     return { authorization: `Bearer ${token}` };
   }
 
-  function syncProvider(ctx: { ui: { setStatus(key: string, text: string | undefined): void } }) {
-    pi.unregisterProvider("anthropic");
-
-    if (keys.length < 2) {
-      registerAnthropicOAuthProvider(pi);
-      updateStatus(ctx);
-      return;
-    }
-
-    registerAnthropicOAuthProvider(pi, makeAuthOverrideHeaders(keys[currentIndex]));
-    updateStatus(ctx);
-  }
-
-  function removeCurrentKey(ctx: {
+  async function syncProvider(ctx: {
     ui: {
       notify(message: string, level: "info" | "warning" | "error"): void;
       setStatus(key: string, text: string | undefined): void;
     };
   }) {
-    const removedKeyNumber = currentIndex + 1;
-    keys.splice(currentIndex, 1);
-    saveConfig({ keys });
+    pi.unregisterProvider("anthropic");
 
-    if (keys.length === 0) {
-      currentIndex = 0;
-      rotated = false;
-      syncProvider(ctx);
-      ctx.ui.notify(`Removed invalid key ${removedKeyNumber}; pool is now empty`, "error");
+    if (credentials.length < 2) {
+      registerAnthropicOAuthProvider(pi);
+      updateStatus(ctx);
       return;
     }
 
-    if (currentIndex >= keys.length) {
+    const active = await ensureFreshCredential(credentials, currentIndex);
+    if (!active) {
+      const removedCredentialNumber = currentIndex + 1;
+      credentials.splice(currentIndex, 1);
+      saveConfig({ credentials });
+
+      if (credentials.length === 0) {
+        currentIndex = 0;
+        rotated = false;
+        registerAnthropicOAuthProvider(pi);
+        updateStatus(ctx);
+        ctx.ui.notify(`Removed expired credential ${removedCredentialNumber}; pool is now empty`, "error");
+        return;
+      }
+
+      if (currentIndex >= credentials.length) {
+        currentIndex = 0;
+      }
+
+      rotated = false;
+      ctx.ui.notify(`Removed expired credential ${removedCredentialNumber}; ${credentials.length} credential${credentials.length === 1 ? "" : "s"} remain`, "warning");
+      await syncProvider(ctx);
+      return;
+    }
+
+    registerAnthropicOAuthProvider(pi, makeAuthOverrideHeaders(active.access));
+    updateStatus(ctx);
+  }
+
+  async function removeCurrentCredential(ctx: {
+    ui: {
+      notify(message: string, level: "info" | "warning" | "error"): void;
+      setStatus(key: string, text: string | undefined): void;
+    };
+  }) {
+    const removedCredentialNumber = currentIndex + 1;
+    credentials.splice(currentIndex, 1);
+    saveConfig({ credentials });
+
+    if (credentials.length === 0) {
+      currentIndex = 0;
+      rotated = false;
+      await syncProvider(ctx);
+      ctx.ui.notify(`Removed invalid credential ${removedCredentialNumber}; pool is now empty`, "error");
+      return;
+    }
+
+    if (currentIndex >= credentials.length) {
       currentIndex = 0;
     }
     rotated = false;
-    syncProvider(ctx);
-    ctx.ui.notify(`Removed invalid key ${removedKeyNumber}; ${keys.length} key${keys.length === 1 ? "" : "s"} remain`, "warning");
+    await syncProvider(ctx);
+    ctx.ui.notify(`Removed invalid credential ${removedCredentialNumber}; ${credentials.length} credential${credentials.length === 1 ? "" : "s"} remain`, "warning");
   }
 
   // --- Commands ---
 
   pi.registerCommand("key-add", {
-    description: "Add current Anthropic OAuth token to key rotation pool",
+    description: "Add current Anthropic OAuth credential to key rotation pool",
     async handler(_args, ctx) {
-      const token = readAnthropicAccessToken();
-      if (!token) {
-        ctx.ui.notify("No Anthropic OAuth token in auth.json. Run /login first.", "error");
+      const credential = readAnthropicCredential();
+      if (!credential) {
+        ctx.ui.notify("No Anthropic OAuth credential in auth.json. Run /login first.", "error");
         return;
       }
 
-      // Load existing keys (including pools with <2 keys)
-      const existing = readConfigKeys();
-      if (existing.includes(token)) {
-        ctx.ui.notify(`Token already in pool (${existing.length} keys total)`, "info");
+      const existing = readConfigCredentials();
+      if (existing.some((entry) => entry.refresh === credential.refresh)) {
+        ctx.ui.notify(`Credential already in pool (${existing.length} total)`, "info");
         return;
       }
 
-      existing.push(token);
-      saveConfig({ keys: existing });
+      existing.push(credential);
+      saveConfig({ credentials: existing });
 
-      // Reload into runtime
-      keys = existing;
+      credentials = existing;
       currentIndex = 0;
       rotated = false;
-      syncProvider(ctx);
+      await syncProvider(ctx);
 
-      const msg = keys.length >= 2
-        ? `Key added — pool now has ${keys.length} keys, rotation active`
-        : `Key added — pool now has ${keys.length} key, need ≥2 for rotation`;
+      const msg = credentials.length >= 2
+        ? `Credential added — pool now has ${credentials.length} credentials, rotation active`
+        : `Credential added — pool now has ${credentials.length} credential, need ≥2 for rotation`;
       ctx.ui.notify(msg, "info");
     },
   });
 
   pi.registerCommand("key-reset", {
-    description: "Reset key rotation back to key 1",
+    description: "Reset key rotation back to credential 1",
     async handler(_args, ctx) {
-      if (keys.length < 2) {
-        ctx.ui.notify("Key rotation not active (need ≥2 keys)", "info");
+      if (credentials.length < 2) {
+        ctx.ui.notify("Key rotation not active (need ≥2 credentials)", "info");
         return;
       }
       currentIndex = 0;
       rotated = false;
-      syncProvider(ctx);
-      ctx.ui.notify("Key rotation reset to key 1", "info");
+      await syncProvider(ctx);
+      ctx.ui.notify("Key rotation reset to credential 1", "info");
     },
   });
 
@@ -272,14 +356,14 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     // Always reset — handles /reload and session transitions cleanly
-    keys = readConfigKeys();
+    credentials = readConfigCredentials();
     currentIndex = 0;
     rotated = false;
-    syncProvider(ctx);
+    await syncProvider(ctx);
   });
 
   pi.on("agent_end", async (event: AgentEndEvent, ctx) => {
-    if (keys.length < 2) return;
+    if (credentials.length < 2) return;
 
     const lastAssistant = findLastAssistant(event.messages);
     if (!lastAssistant) return;
@@ -293,23 +377,23 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    // Error path: check if the active anthropic key should be removed or rotated
+    // Error path: check if the active anthropic credential should be removed or rotated
     const provider = lastAssistant.provider ?? "";
     if (provider !== "anthropic") return;
     if (!lastAssistant.errorMessage) return;
 
     if (AUTH_ERROR_RE.test(lastAssistant.errorMessage)) {
-      removeCurrentKey(ctx);
+      await removeCurrentCredential(ctx);
       return;
     }
 
     if (!RATE_LIMIT_RE.test(lastAssistant.errorMessage)) return;
 
-    // Rotate to next key
-    currentIndex = (currentIndex + 1) % keys.length;
+    // Rotate to next credential
+    currentIndex = (currentIndex + 1) % credentials.length;
     rotated = true;
-    syncProvider(ctx);
-    ctx.ui.notify(`Key rotated to ${currentIndex + 1}/${keys.length} (rate limited)`, "warning");
+    await syncProvider(ctx);
+    ctx.ui.notify(`Key rotated to ${currentIndex + 1}/${credentials.length} (rate limited)`, "warning");
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {

@@ -49,10 +49,74 @@ export function fromClaudeCodeToolName(name: string, tools?: Tool[]): string {
   return tools?.find((tool) => tool.name.toLowerCase() === lower)?.name ?? name;
 }
 
+/**
+ * Find the first invalid tool-exchange boundary and return the index to truncate at.
+ * An assistant with toolCall blocks is valid only if the immediately following
+ * consecutive toolResult messages have IDs that exactly cover the toolCall IDs.
+ * Orphaned toolResult messages (not preceded by a matching assistant) also trigger truncation.
+ */
+function findValidToolBoundary(messages: Message[]): number {
+  let i = 0;
+  while (i < messages.length) {
+    const msg = messages[i];
+
+    if (msg.role === "toolResult") {
+      // Orphaned toolResult — truncate here
+      return i;
+    }
+
+    if (msg.role === "assistant") {
+      const callIds = msg.content
+        .filter((b): b is ToolCall => b.type === "toolCall")
+        .map((b) => b.id);
+
+      if (callIds.length === 0) {
+        i++;
+        continue;
+      }
+
+      // Duplicate call IDs would collapse to the same Anthropic tool_use_id
+      if (new Set(callIds).size !== callIds.length) {
+        return i;
+      }
+
+      // Collect following consecutive toolResult messages
+      const resultIds: string[] = [];
+      let j = i + 1;
+      while (j < messages.length && messages[j]?.role === "toolResult") {
+        resultIds.push((messages[j] as ToolResultMessage).toolCallId);
+        j++;
+      }
+
+      if (new Set(resultIds).size !== resultIds.length) {
+        return i;
+      }
+
+      // Exact coverage: same count, same members
+      const sortedCalls = [...callIds].sort();
+      const sortedResults = [...resultIds].sort();
+      if (
+        sortedCalls.length !== sortedResults.length ||
+        sortedCalls.some((id, idx) => id !== sortedResults[idx])
+      ) {
+        return i; // Invalid boundary — truncate from this assistant onward
+      }
+
+      i = j; // Skip past the valid toolResult batch
+      continue;
+    }
+
+    i++;
+  }
+
+  return messages.length; // All valid
+}
+
 export function convertPiMessagesToAnthropic(
   messages: Message[],
   isOAuth: boolean,
 ): MessageParam[] {
+  const safeEnd = findValidToolBoundary(messages);
   const params: MessageParam[] = [];
   const toolIdMap = new Map<string, string>();
   const usedToolIds = new Set<string>();
@@ -73,7 +137,7 @@ export function convertPiMessagesToAnthropic(
     return candidate;
   };
 
-  for (let i = 0; i < messages.length; i++) {
+  for (let i = 0; i < safeEnd; i++) {
     const message = messages[i];
 
     if (message.role === "user") {

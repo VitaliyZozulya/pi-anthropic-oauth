@@ -101,7 +101,11 @@ export function streamAnthropicOAuth(
       const isOAuth = isClaudeOAuthAccessToken(apiKey);
       const defaultHeaders = makeDefaultHeaders(isOAuth, options);
 
-      if (isOAuth) defaultHeaders.authorization = `Bearer ${apiKey}`;
+      // Only set OAuth authorization if key rotation hasn't already provided one.
+      // When rotation is active, options.headers contains the rotated token via
+      // makeDefaultHeaders — don't overwrite it with the original OAuth token.
+      if (isOAuth && !defaultHeaders.authorization)
+        defaultHeaders.authorization = `Bearer ${apiKey}`;
 
       const client = new Anthropic({
         baseURL: model.baseUrl,
