@@ -10,7 +10,7 @@ import {
   type Model,
   type SimpleStreamOptions,
   type StopReason,
-} from "@mariozechner/pi-ai";
+} from "@earendil-works/pi-ai";
 import { USER_AGENT, isClaudeOAuthAccessToken } from "./auth.ts";
 import {
   convertPiMessagesToAnthropic,
@@ -40,6 +40,28 @@ function mapStopReason(reason: string | null | undefined): StopReason {
     default:
       return "error";
   }
+}
+
+export function getAnthropicAuthMode(
+  apiKey: string,
+  headers?: Record<string, string>,
+): {
+  apiKeyIsOAuth: boolean;
+  headerOAuthToken: string | undefined;
+  isOAuth: boolean;
+  missingOAuthCredential: boolean;
+} {
+  const apiKeyIsOAuth = isClaudeOAuthAccessToken(apiKey);
+  const headerAuth = headers?.authorization ?? headers?.Authorization;
+  const headerOAuthToken =
+    typeof headerAuth === "string" ? headerAuth.match(/^Bearer\s+(\S+)/i)?.[1] : undefined;
+  const isOAuth = apiKeyIsOAuth || Boolean(headerOAuthToken);
+  return {
+    apiKeyIsOAuth,
+    headerOAuthToken,
+    isOAuth,
+    missingOAuthCredential: !isOAuth && (!apiKey || apiKey === "ANTHROPIC_MAX_API_KEY"),
+  };
 }
 
 function makeDefaultHeaders(
@@ -98,19 +120,24 @@ export function streamAnthropicOAuth(
 
     try {
       const apiKey = options?.apiKey ?? "";
-      const isOAuth = isClaudeOAuthAccessToken(apiKey);
+      const { apiKeyIsOAuth, headerOAuthToken, isOAuth, missingOAuthCredential } =
+        getAnthropicAuthMode(apiKey, options?.headers);
       const defaultHeaders = makeDefaultHeaders(isOAuth, options);
+
+      if (missingOAuthCredential) {
+        throw new Error("Anthropic OAuth credential missing or invalid. Run '/login anthropic' to re-authenticate.");
+      }
 
       // Only set OAuth authorization if key rotation hasn't already provided one.
       // When rotation is active, options.headers contains the rotated token via
       // makeDefaultHeaders — don't overwrite it with the original OAuth token.
-      if (isOAuth && !defaultHeaders.authorization)
+      if (apiKeyIsOAuth && !defaultHeaders.authorization && !defaultHeaders.Authorization)
         defaultHeaders.authorization = `Bearer ${apiKey}`;
 
       const client = new Anthropic({
         baseURL: model.baseUrl,
         apiKey: isOAuth ? undefined : apiKey,
-        authToken: isOAuth ? apiKey : undefined,
+        authToken: headerOAuthToken ?? (apiKeyIsOAuth ? apiKey : undefined),
         defaultHeaders,
         dangerouslyAllowBrowser: true,
       });

@@ -2,26 +2,48 @@ import { createServer } from "node:http";
 import type {
   OAuthCredentials,
   OAuthLoginCallbacks,
-} from "@mariozechner/pi-ai";
+} from "@earendil-works/pi-ai";
 
 const CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const AUTHORIZE_URL = "https://claude.ai/oauth/authorize";
 const TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
 const REDIRECT_URI = "https://platform.claude.com/oauth/code/callback";
-const SCOPES = [
+// Scopes for initial authorization (/login flow).
+// Matches Claude Code CLI's combined authorize scope set.
+export const AUTH_SCOPES = [
   "org:create_api_key",
   "user:profile",
   "user:inference",
   "user:sessions:claude_code",
   "user:mcp_servers",
-  "user:file_upload",
+].join(" ");
+
+// Scopes for token refresh.
+// Matches Claude Code CLI's refresh scope set.
+// Does NOT include org:create_api_key (auth-only) or user:file_upload (invalid).
+export const REFRESH_SCOPES = [
+  "user:profile",
+  "user:inference",
+  "user:sessions:claude_code",
+  "user:mcp_servers",
 ].join(" ");
 const USER_AGENT = "claude-code/2.1.97";
 const LOCAL_CALLBACK_TIMEOUT = 5 * 60 * 1000;
 const MAX_TOKEN_RETRIES = 2;
 const INITIAL_RETRY_DELAY_MS = 5000;
+const TOKEN_EXPIRY_BUFFER_MS = 15 * 60 * 1000;
 
 export { USER_AGENT };
+
+export function isReauthRequiredError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /invalid_grant|refresh token not found or invalid/i.test(msg);
+}
+
+export function isFatalAuthError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return isReauthRequiredError(err) || /invalid_client|\b400\b|\b401\b/i.test(msg);
+}
 
 type ParsedAuthInput = { code: string; state: string };
 type LocalAuthorization = {
@@ -100,7 +122,7 @@ export async function loginAnthropic(
   return {
     access: data.access_token,
     refresh: data.refresh_token,
-    expires: Date.now() + data.expires_in * 1000 - 5 * 60 * 1000,
+    expires: Date.now() + data.expires_in * 1000 - TOKEN_EXPIRY_BUFFER_MS,
   };
 }
 
@@ -118,12 +140,15 @@ export async function refreshAnthropicToken(
           grant_type: "refresh_token",
           client_id: CLIENT_ID,
           refresh_token: credentials.refresh,
-          scope: SCOPES,
+          scope: REFRESH_SCOPES,
         }),
       },
       "Token refresh",
     );
-  } catch {
+  } catch (err) {
+    if (isFatalAuthError(err)) {
+      throw err instanceof Error ? err : new Error(String(err));
+    }
     if (credentials.expires > Date.now()) {
       return { ...credentials, expires: Date.now() + 30_000 };
     }
@@ -139,7 +164,7 @@ export async function refreshAnthropicToken(
   return {
     access: data.access_token,
     refresh: data.refresh_token || credentials.refresh,
-    expires: Date.now() + data.expires_in * 1000 - 5 * 60 * 1000,
+    expires: Date.now() + data.expires_in * 1000 - TOKEN_EXPIRY_BUFFER_MS,
   };
 }
 
@@ -153,7 +178,7 @@ function makeAuthorizeUrl(
     client_id: CLIENT_ID,
     response_type: "code",
     redirect_uri: redirectUri,
-    scope: SCOPES,
+    scope: AUTH_SCOPES,
     code_challenge: challenge,
     code_challenge_method: "S256",
     state,
@@ -170,7 +195,35 @@ async function fetchWithRetry(
   let lastError: Error | undefined;
 
   for (let attempt = 0; attempt <= MAX_TOKEN_RETRIES; attempt++) {
-    const response = await fetch(url, init);
+    let response: Response;
+    try {
+      response = await fetch(url, init);
+    } catch (err) {
+      // Abort is never retryable — user/caller requested cancellation.
+      // Without this guard, an aborted OAuth login would loop through
+      // the retry budget (~15s) before surfacing the abort to the caller.
+      const signal = init.signal;
+      const isAbort =
+        (signal && signal.aborted) ||
+        (err instanceof Error && err.name === "AbortError") ||
+        (typeof err === "object" &&
+          err !== null &&
+          "name" in err &&
+          (err as { name?: unknown }).name === "AbortError");
+      if (isAbort) {
+        throw err instanceof Error ? err : new Error(String(err));
+      }
+      // Network-class error (DNS, ECONNRESET, socket hangup, etc.).
+      // Treat these like retryable HTTP errors so a single blip doesn't
+      // surface as a terminal token-refresh failure.
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (attempt < MAX_TOKEN_RETRIES) {
+        const delayMs = INITIAL_RETRY_DELAY_MS * 2 ** attempt;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      throw lastError;
+    }
 
     if (response.ok) return response;
 
