@@ -1,9 +1,8 @@
-import { existsSync, symlinkSync, readFileSync, writeFileSync, mkdirSync, statSync, chmodSync, watch, openSync, closeSync, unlinkSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, statSync, chmodSync, watch, openSync, closeSync, unlinkSync } from "node:fs";
 import type { FSWatcher } from "node:fs";
-import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import type { ExtensionAPI, AgentEndEvent } from "@earendil-works/pi-coding-agent";
-import { FileAuthStorageBackend } from "@earendil-works/pi-coding-agent";
+import * as piAgent from "@earendil-works/pi-coding-agent";
 import { loginAnthropic, refreshAnthropicToken, isFatalAuthError, isReauthRequiredError } from "./auth.ts";
 import { streamAnthropicOAuth } from "./stream.ts";
 
@@ -60,16 +59,6 @@ const MODELS = [
   },
 ];
 
-function ensureClaudeCodeSymlink() {
-  const target = join(homedir(), ".pi");
-  const link = join(homedir(), ".Claude Code");
-  if (existsSync(target) && !existsSync(link)) {
-    try {
-      symlinkSync(target, link);
-    } catch {}
-  }
-}
-
 export function registerAnthropicOAuthProvider(
   pi: Pick<ExtensionAPI, "registerProvider">,
   headers?: Record<string, string>,
@@ -101,7 +90,7 @@ export function rebindAnthropicOAuthProvider(
 
 // --- Key Rotation ---
 //
-// Reads credentials from ~/.pi/agent/key-rotation.json:
+// Reads credentials from the active Pi profile’s key-rotation.json:
 //   { "credentials": [{ "access": "sk-ant-oat-...", "refresh": "...", "expires": 123 }, ...] }
 //
 // On rate-limit errors during agent_end, rotates to the next credential by
@@ -121,7 +110,16 @@ export function rebindAnthropicOAuthProvider(
 const STATUS_KEY = "key-rotation";
 const REAUTH_STATUS_KEY = "anthropic-oauth-reauth";
 const REAUTH_STATUS_TEXT = "Anthropic OAuth needs /login anthropic";
-const AGENT_DIR = join(homedir(), ".pi", "agent");
+const AGENT_DIR = piAgent.getAgentDir();
+
+// Pi 1.6 no longer exports this backend. On those versions Pi owns refresh
+// of its credential; never emulate its auth.json lock or write unlocked.
+type LegacyAuthBackend = new (path: string) => {
+  withLockAsync<T>(fn: (current: string | undefined) => Promise<{ result: T; next?: string }>): Promise<T>;
+};
+const LegacyFileAuthStorageBackend = (piAgent as {
+  FileAuthStorageBackend?: LegacyAuthBackend;
+}).FileAuthStorageBackend;
 const CONFIG_PATH = join(AGENT_DIR, "key-rotation.json");
 const AUTH_PATH = join(AGENT_DIR, "auth.json");
 
@@ -751,12 +749,12 @@ export default function (pi: ExtensionAPI) {
   //     subagent, requests for `anthropic/claude-opus-4-7` fail model lookup.
   //  2. pi-ai's built-in `anthropic` provider uses api="anthropic-messages"
   //     with API-key auth. Our provider uses api="anthropic-max-api" with OAuth
-  //     bearer tokens read from ~/.pi/agent/auth.json. Skipping registration
+  //     bearer tokens read from the active Pi profile’s auth.json. Skipping registration
   //     here means subagents fall back to the built-in API-key path and fail
   //     with "invalid x-api-key" on OAuth-only accounts.
   //
   // Subagent credential sourcing:
-  //  - Subagents read ~/.pi/agent/auth.json directly (inherited by fs path,
+  //  - Subagents read the active Pi profile’s auth.json directly (inherited by fs path,
   //    not passed through env). auth.json must be valid or the sentinel
   //    footgun documented in config/rules/pi-extensions.md § "Provider Config
   //    apiKey Field" surfaces as `invalid x-api-key` instead of `/login`.
@@ -770,8 +768,6 @@ export default function (pi: ExtensionAPI) {
   // Everything below is parent-process-only: filesystem side effects, key
   // rotation pool, proactive refresh timer, /key-* commands, and UI status.
   if (process.env.PI_SUBAGENT === "1") return;
-
-  ensureClaudeCodeSymlink();
 
   // --- Key Rotation State ---
 
@@ -907,7 +903,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   async function proactivelyRefreshAnthropic(ctx: UiCtx): Promise<void> {
-    if (refreshInProgress) return;
+    if (!LegacyFileAuthStorageBackend || refreshInProgress) return;
     refreshInProgress = true;
     try {
       // Cheap pre-check without holding the lock.
@@ -917,7 +913,7 @@ export default function (pi: ExtensionAPI) {
       if (shouldSkipProactiveRefreshForReauth(proactiveReauthState, cred.refresh)) return;
       if (Date.now() < cred.expires - REFRESH_AHEAD_MS) return;
 
-      const authStorage = new FileAuthStorageBackend(AUTH_PATH);
+      const authStorage = new LegacyFileAuthStorageBackend(AUTH_PATH);
       type Outcome = { oldRefresh: string; newCred: PoolCredential } | null;
 
       const outcome = await authStorage.withLockAsync<Outcome>(async (current) => {
@@ -1130,7 +1126,7 @@ export default function (pi: ExtensionAPI) {
     ctx.ui.setStatus(REAUTH_STATUS_KEY, undefined);
     await syncProvider(ctx);
 
-    if (!refreshTimer) {
+    if (LegacyFileAuthStorageBackend && !refreshTimer) {
       refreshTimer = setInterval(() => {
         const timerCtx = proactiveRefreshCtx;
         if (!timerCtx) return;
@@ -1140,10 +1136,12 @@ export default function (pi: ExtensionAPI) {
       }, REFRESH_CHECK_INTERVAL_MS);
       refreshTimer.unref?.();
     }
-    // Immediate check so idle-then-wake doesn't wait a full interval.
-    void proactivelyRefreshAnthropic(ctx).catch((err) =>
-      console.warn(`[anthropic-oauth] proactive refresh initial error: ${err instanceof Error ? err.message : String(err)}`),
-    );
+    // Immediate check on versions with the legacy backend.
+    if (LegacyFileAuthStorageBackend) {
+      void proactivelyRefreshAnthropic(ctx).catch((err) =>
+        console.warn(`[anthropic-oauth] proactive refresh initial error: ${err instanceof Error ? err.message : String(err)}`),
+      );
+    }
 
     // T-095: cross-process auth.json watcher. Set up AFTER the refresh timer
     // so the initial-tick refresh is not racing an uninitialised watcher.

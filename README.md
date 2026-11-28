@@ -11,18 +11,10 @@ Anthropic OAuth provider for [pi](https://github.com/nickarino/pi-coding-agent) 
 
 ## Installation
 
-Copy or symlink the extension directory into your pi extensions folder:
+Install the fork as a Pi package, pinned to a reviewed revision:
 
 ```bash
-# Symlink (recommended — stays in sync with repo)
-mkdir -p ~/.pi/agent/extensions/anthropic-oauth
-for f in auth.ts convert.ts index.ts prompt.ts stream.ts; do
-  ln -sf /path/to/pi-anthropic-oauth/$f ~/.pi/agent/extensions/anthropic-oauth/$f
-done
-
-# Or copy (note: copy contents into the target, not the directory itself)
-mkdir -p ~/.pi/agent/extensions/anthropic-oauth
-cp auth.ts convert.ts index.ts prompt.ts stream.ts ~/.pi/agent/extensions/anthropic-oauth/
+pi install git:https://github.com/VitaliyZozulya/pi-anthropic-oauth.git@<commit>
 ```
 
 Restart pi or run `/reload` to activate.
@@ -31,11 +23,11 @@ Restart pi or run `/reload` to activate.
 
 ### OAuth (auth.json)
 
-OAuth credentials are managed automatically by pi. Run `/login` in a pi session to authenticate with your Anthropic account. Credentials are stored in `~/.pi/agent/auth.json`.
+OAuth credentials are managed automatically by pi. Run `/login` in a pi session to authenticate with your Anthropic account. Credentials are stored in `auth.json` in the active Pi profile (`PI_CODING_AGENT_DIR` when set). On Pi 1.6, Pi refreshes its own stored credential when needed; the extension does not schedule an extra proactive refresh of `auth.json`.
 
 ### Key Rotation (key-rotation.json)
 
-To enable key rotation, create `~/.pi/agent/key-rotation.json`:
+To enable key rotation, create `key-rotation.json` in the active Pi profile:
 
 ```json
 {
@@ -46,7 +38,7 @@ To enable key rotation, create `~/.pi/agent/key-rotation.json`:
 }
 ```
 
-Secure the file: `chmod 600 ~/.pi/agent/key-rotation.json`
+Secure the file: `chmod 600 <profile>/key-rotation.json`
 
 Key rotation requires at least 2 keys in the pool. With fewer than 2, the extension uses the standard OAuth flow.
 

@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "Anthropic OAuth provider for pi with automatic API key rotation",
   "main": "index.ts",
+  "pi": { "extensions": ["./index.ts"] },
   "type": "module",
   "scripts": {
     "test": "node --test *.test.ts"
