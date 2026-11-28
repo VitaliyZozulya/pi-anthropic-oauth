@@ -62,7 +62,7 @@ describe("B-069: rebindAnthropicOAuthProvider", () => {
     assert.equal(registerStep, 1, "register must be the second call");
   });
 
-  it("delegates to registerAnthropicOAuthProvider so oauth/streamSimple/models are preserved", () => {
+  it("delegates to registerAnthropicOAuthProvider so OAuth and streaming are preserved without replacing the catalog", () => {
     let capturedConfig: any = null;
     const fakePi = {
       unregisterProvider: () => {},
@@ -72,8 +72,8 @@ describe("B-069: rebindAnthropicOAuthProvider", () => {
     rebindAnthropicOAuthProvider(fakePi as any, "sk-ant-oat-xyz");
 
     assert.equal(capturedConfig.baseUrl, "https://api.anthropic.com");
-    assert.equal(capturedConfig.api, "anthropic-max-api");
-    assert.ok(Array.isArray(capturedConfig.models) && capturedConfig.models.length > 0);
+    assert.equal(capturedConfig.api, "anthropic-messages");
+    assert.equal(capturedConfig.models, undefined);
     assert.ok(capturedConfig.oauth && typeof capturedConfig.oauth.refreshToken === "function");
     assert.equal(typeof capturedConfig.streamSimple, "function");
     assert.equal(capturedConfig.headers.authorization, "Bearer sk-ant-oat-xyz");

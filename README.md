@@ -17,7 +17,7 @@ Install the fork as a Pi package, pinned to a reviewed revision:
 pi install git:https://github.com/VitaliyZozulya/pi-anthropic-oauth.git@<commit>
 ```
 
-Restart pi or run `/reload` to activate.
+Restart pi or run `/reload` to activate. On Pi 1.6, the fork uses Pi’s Anthropic model catalog; a listed model is not a guarantee of access with your subscription.
 
 ## Configuration
 

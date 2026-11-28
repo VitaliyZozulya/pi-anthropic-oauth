@@ -6,59 +6,6 @@ import * as piAgent from "@earendil-works/pi-coding-agent";
 import { loginAnthropic, refreshAnthropicToken, isFatalAuthError, isReauthRequiredError } from "./auth.ts";
 import { streamAnthropicOAuth } from "./stream.ts";
 
-// Context windows match pi-ai's built-in catalog
-// (node_modules/@earendil-works/pi-ai/dist/models.generated.js). Because the
-// extension passes `models` to `registerProvider`, pi replaces pi-ai's
-// built-in anthropic catalog wholesale — we MUST mirror the real values
-// here, or we silently clobber them (T-081).
-const MODELS = [
-  {
-    id: "claude-opus-4-7",
-    name: "Claude Opus 4.7",
-    reasoning: true,
-    input: ["text", "image"] as ("text" | "image")[],
-    cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
-    contextWindow: 1000000,
-    maxTokens: 128000,
-  },
-  {
-    id: "claude-opus-4-7",
-    name: "Claude Opus 4.7",
-    reasoning: true,
-    input: ["text", "image"] as ("text" | "image")[],
-    cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
-    contextWindow: 1000000,
-    maxTokens: 128000,
-  },
-  {
-    id: "claude-opus-4-6",
-    name: "Claude Opus 4.6",
-    reasoning: true,
-    input: ["text", "image"] as ("text" | "image")[],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 1000000,
-    maxTokens: 128000,
-  },
-  {
-    id: "claude-sonnet-4-6",
-    name: "Claude Sonnet 4.6",
-    reasoning: true,
-    input: ["text", "image"] as ("text" | "image")[],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 1000000,
-    maxTokens: 64000,
-  },
-  {
-    id: "claude-haiku-4-5",
-    name: "Claude Haiku 4.5",
-    reasoning: true,
-    input: ["text", "image"] as ("text" | "image")[],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 200000,
-    maxTokens: 64000,
-  },
-];
-
 export function registerAnthropicOAuthProvider(
   pi: Pick<ExtensionAPI, "registerProvider">,
   headers?: Record<string, string>,
@@ -66,8 +13,8 @@ export function registerAnthropicOAuthProvider(
   pi.registerProvider("anthropic", {
     baseUrl: "https://api.anthropic.com",
     apiKey: "ANTHROPIC_MAX_API_KEY",
-    api: "anthropic-max-api",
-    models: [...MODELS],
+    // Keep Pi’s Anthropic catalog and match its API ID so Pi dispatches to our stream.
+    api: "anthropic-messages",
     oauth: {
       name: "Claude Pro/Max",
       login: loginAnthropic,
@@ -743,15 +690,8 @@ export function completeProactiveRefresh(args: {
 }
 
 export default function (pi: ExtensionAPI) {
-  // Provider registration must run in BOTH parent and subagent processes:
-  //  1. pi-ai's built-in anthropic catalog does not include `claude-opus-4-7`;
-  //     only this extension's MODELS array does. Without re-registering in the
-  //     subagent, requests for `anthropic/claude-opus-4-7` fail model lookup.
-  //  2. pi-ai's built-in `anthropic` provider uses api="anthropic-messages"
-  //     with API-key auth. Our provider uses api="anthropic-max-api" with OAuth
-  //     bearer tokens read from the active Pi profile’s auth.json. Skipping registration
-  //     here means subagents fall back to the built-in API-key path and fail
-  //     with "invalid x-api-key" on OAuth-only accounts.
+  // Register in both parent and subagents so both use the fork’s OAuth and
+  // stream implementation with Pi’s Anthropic catalog.
   //
   // Subagent credential sourcing:
   //  - Subagents read the active Pi profile’s auth.json directly (inherited by fs path,
