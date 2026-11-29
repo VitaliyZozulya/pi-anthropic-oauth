@@ -27,7 +27,7 @@ export const REFRESH_SCOPES = [
   "user:sessions:claude_code",
   "user:mcp_servers",
 ].join(" ");
-const USER_AGENT = "claude-code/2.1.97";
+const USER_AGENT = "claude-code/2.1.332";
 const LOCAL_CALLBACK_TIMEOUT = 5 * 60 * 1000;
 const MAX_TOKEN_RETRIES = 2;
 const INITIAL_RETRY_DELAY_MS = 5000;
