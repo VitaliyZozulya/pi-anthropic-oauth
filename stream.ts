@@ -5,11 +5,13 @@ import {
   type AssistantMessage,
   type AssistantMessageEventStream,
   calculateCost,
-  type Context,
   createAssistantMessageEventStream,
+  getCurrentSystemPrompt,
+  getCurrentTools,
   type Model,
   type SimpleStreamOptions,
   type StopReason,
+  type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { USER_AGENT, isClaudeOAuthAccessToken } from "./auth.ts";
 import {
@@ -94,7 +96,7 @@ function makeDefaultHeaders(
 
 export function streamAnthropicOAuth(
   model: Model<Api>,
-  context: Context,
+  context: TranscriptContext,
   options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
@@ -145,17 +147,21 @@ export function streamAnthropicOAuth(
       const maxTokens =
         options?.maxTokens || Math.floor(model.maxTokens / 3);
 
+      const { messages } = context;
+      const tools = getCurrentTools(messages);
       const params: MessageCreateParamsStreaming = {
         model: model.id,
-        messages: convertPiMessagesToAnthropic(context.messages, isOAuth),
+        messages: convertPiMessagesToAnthropic(
+          messages.filter((message) => message.role !== "system"),
+          isOAuth,
+        ),
         max_tokens: maxTokens,
         stream: true,
       };
 
-      const system = buildAnthropicSystemPrompt(context.systemPrompt, isOAuth);
+      const system = buildAnthropicSystemPrompt(getCurrentSystemPrompt(messages), isOAuth);
       if (system) params.system = system as never;
-      if (context.tools?.length)
-        params.tools = convertPiToolsToAnthropic(context.tools, isOAuth);
+      if (tools.length) params.tools = convertPiToolsToAnthropic(tools, isOAuth);
 
       if (options?.reasoning && model.reasoning && maxTokens > 1) {
         const defaultBudgets: Record<string, number> = {
@@ -233,10 +239,7 @@ export function streamAnthropicOAuth(
               type: "toolCall",
               id: event.content_block.id,
               name: isOAuth
-                ? fromClaudeCodeToolName(
-                    event.content_block.name,
-                    context.tools,
-                  )
+                ? fromClaudeCodeToolName(event.content_block.name, tools)
                 : event.content_block.name,
               arguments: {},
               partialJson: "",
