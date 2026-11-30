@@ -1,4 +1,4 @@
-import type { ContentBlockParam, MessageParam, ToolUnion } from "@anthropic-ai/sdk/resources/messages.js";
+import type { ContentBlockParam, MessageParam, ToolResultBlockParam, ToolUnion } from "@anthropic-ai/sdk/resources/messages.js";
 
 type ToolResultContentBlock =
   | { type: "text"; text: string }
@@ -50,81 +50,24 @@ export function fromClaudeCodeToolName(name: string, tools?: Tool[]): string {
 }
 
 /**
- * Find the first invalid tool-exchange boundary and return the index to truncate at.
- * An assistant with toolCall blocks is valid only if the immediately following
- * consecutive toolResult messages have IDs that exactly cover the toolCall IDs.
- * Orphaned toolResult messages (not preceded by a matching assistant) also trigger truncation.
+ * Convert a Pi transcript to Anthropic messages, repairing invalid tool exchanges
+ * locally instead of truncating (mirrors pi-ai transformMessages semantics):
+ * - errored/aborted assistant turns are skipped entirely (pi-ai does the same);
+ * - every tool_use gets its own unique Anthropic id, so duplicate Pi call ids stay
+ *   valid; results are paired to calls in order (first unanswered call with that id);
+ * - toolCalls without a result in the immediately following toolResult run get a
+ *   synthetic `No result provided` error tool_result appended to that batch;
+ * - toolResults that match no unanswered call of the preceding assistant
+ *   (orphan, duplicate, unknown id) are dropped individually.
  */
-function findValidToolBoundary(messages: Message[]): number {
-  let i = 0;
-  while (i < messages.length) {
-    const msg = messages[i];
-
-    if (msg.role === "toolResult") {
-      // Orphaned toolResult — truncate here
-      return i;
-    }
-
-    if (msg.role === "assistant") {
-      const callIds = msg.content
-        .filter((b): b is ToolCall => b.type === "toolCall")
-        .map((b) => b.id);
-
-      if (callIds.length === 0) {
-        i++;
-        continue;
-      }
-
-      // Duplicate call IDs would collapse to the same Anthropic tool_use_id
-      if (new Set(callIds).size !== callIds.length) {
-        return i;
-      }
-
-      // Collect following consecutive toolResult messages
-      const resultIds: string[] = [];
-      let j = i + 1;
-      while (j < messages.length && messages[j]?.role === "toolResult") {
-        resultIds.push((messages[j] as ToolResultMessage).toolCallId);
-        j++;
-      }
-
-      if (new Set(resultIds).size !== resultIds.length) {
-        return i;
-      }
-
-      // Exact coverage: same count, same members
-      const sortedCalls = [...callIds].sort();
-      const sortedResults = [...resultIds].sort();
-      if (
-        sortedCalls.length !== sortedResults.length ||
-        sortedCalls.some((id, idx) => id !== sortedResults[idx])
-      ) {
-        return i; // Invalid boundary — truncate from this assistant onward
-      }
-
-      i = j; // Skip past the valid toolResult batch
-      continue;
-    }
-
-    i++;
-  }
-
-  return messages.length; // All valid
-}
-
 export function convertPiMessagesToAnthropic(
   messages: Message[],
   isOAuth: boolean,
 ): MessageParam[] {
-  const safeEnd = findValidToolBoundary(messages);
   const params: MessageParam[] = [];
-  const toolIdMap = new Map<string, string>();
   const usedToolIds = new Set<string>();
 
-  const getAnthropicToolId = (id: string): string => {
-    const existing = toolIdMap.get(id);
-    if (existing) return existing;
-
+  const newAnthropicToolId = (id: string): string => {
     let base = sanitizeSurrogates(id).replace(/[^a-zA-Z0-9_-]/g, "_");
     if (!base) base = "tool";
     let candidate = base;
@@ -133,11 +76,10 @@ export function convertPiMessagesToAnthropic(
       candidate = `${base}_${suffix++}`;
     }
     usedToolIds.add(candidate);
-    toolIdMap.set(id, candidate);
     return candidate;
   };
 
-  for (let i = 0; i < safeEnd; i++) {
+  for (let i = 0; i < messages.length; i++) {
     const message = messages[i];
 
     if (message.role === "user") {
@@ -157,50 +99,53 @@ export function convertPiMessagesToAnthropic(
       continue;
     }
 
-    if (message.role === "assistant") {
-      const blocks: ContentBlockParam[] = [];
-      for (const block of message.content) {
-        if (block.type === "text" && block.text.trim()) {
-          blocks.push({ type: "text", text: sanitizeSurrogates(block.text) });
-        } else if (block.type === "thinking" && block.thinking.trim()) {
-          blocks.push({ type: "text", text: sanitizeSurrogates(block.thinking) });
-        } else if (block.type === "toolCall") {
-          blocks.push({
-            type: "tool_use",
-            id: getAnthropicToolId(block.id),
-            name: isOAuth ? toClaudeCodeToolName(block.name) : block.name,
-            input: block.arguments,
-          });
-        }
-      }
-      if (blocks.length > 0) params.push({ role: "assistant", content: blocks });
-      continue;
-    }
+    // Orphan toolResult (not directly after a replayed assistant turn): drop it.
+    if (message.role !== "assistant") continue;
+    if (message.stopReason === "error" || message.stopReason === "aborted") continue;
 
-    if (message.role === "toolResult") {
-      const toolResults = [
-        {
-          type: "tool_result" as const,
-          tool_use_id: getAnthropicToolId(message.toolCallId),
-          content: convertToolResultContentToAnthropic(message.content),
-          is_error: message.isError,
-        },
-      ];
-
-      let j = i + 1;
-      while (j < messages.length && messages[j]?.role === "toolResult") {
-        const nextMessage = messages[j] as ToolResultMessage;
-        toolResults.push({
-          type: "tool_result" as const,
-          tool_use_id: getAnthropicToolId(nextMessage.toolCallId),
-          content: convertToolResultContentToAnthropic(nextMessage.content),
-          is_error: nextMessage.isError,
+    const blocks: ContentBlockParam[] = [];
+    const calls: { piId: string; anthropicId: string; answered: boolean }[] = [];
+    for (const block of message.content) {
+      if (block.type === "text" && block.text.trim()) {
+        blocks.push({ type: "text", text: sanitizeSurrogates(block.text) });
+      } else if (block.type === "thinking" && block.thinking.trim()) {
+        blocks.push({ type: "text", text: sanitizeSurrogates(block.thinking) });
+      } else if (block.type === "toolCall") {
+        const anthropicId = newAnthropicToolId(block.id);
+        calls.push({ piId: block.id, anthropicId, answered: false });
+        blocks.push({
+          type: "tool_use",
+          id: anthropicId,
+          name: isOAuth ? toClaudeCodeToolName(block.name) : block.name,
+          input: block.arguments,
         });
-        j++;
       }
-      i = j - 1;
-      params.push({ role: "user", content: toolResults });
     }
+    if (blocks.length > 0) params.push({ role: "assistant", content: blocks });
+
+    const toolResults: ToolResultBlockParam[] = [];
+    while (messages[i + 1]?.role === "toolResult") {
+      const result = messages[++i] as ToolResultMessage;
+      const call = calls.find((c) => !c.answered && c.piId === result.toolCallId);
+      if (!call) continue; // duplicate / unknown id: drop
+      call.answered = true;
+      toolResults.push({
+        type: "tool_result",
+        tool_use_id: call.anthropicId,
+        content: convertToolResultContentToAnthropic(result.content),
+        is_error: result.isError,
+      });
+    }
+    for (const call of calls) {
+      if (call.answered) continue;
+      toolResults.push({
+        type: "tool_result",
+        tool_use_id: call.anthropicId,
+        content: "No result provided",
+        is_error: true,
+      });
+    }
+    if (toolResults.length > 0) params.push({ role: "user", content: toolResults });
   }
 
   const last = params.at(-1);
