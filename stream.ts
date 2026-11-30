@@ -5,6 +5,7 @@ import {
   type AssistantMessage,
   type AssistantMessageEventStream,
   calculateCost,
+  clampThinkingLevel,
   createAssistantMessageEventStream,
   getCurrentSystemPrompt,
   getCurrentTools,
@@ -22,12 +23,16 @@ import {
 } from "./convert.ts";
 import { buildAnthropicSystemPrompt } from "./prompt.ts";
 
-const REQUIRED_BETAS = [
+const OAUTH_BETAS = [
   "claude-code-20250219",
   "oauth-2025-04-20",
-  "fine-grained-tool-streaming-2025-05-14",
-  "interleaved-thinking-2025-05-14",
 ] as const;
+
+// The pinned SDK predates adaptive thinking but passes these fields through.
+type StreamRequest = Omit<MessageCreateParamsStreaming, "thinking"> & {
+  thinking?: MessageCreateParamsStreaming["thinking"] | { type: "adaptive"; display: "summarized" };
+  output_config?: { effort: string };
+};
 
 function mapStopReason(reason: string | null | undefined): StopReason {
   switch (reason) {
@@ -68,22 +73,20 @@ export function getAnthropicAuthMode(
 
 function makeDefaultHeaders(
   isOAuth: boolean,
+  adaptive: boolean,
   options?: SimpleStreamOptions,
 ): Record<string, string> {
+  const betas = [...(isOAuth ? OAUTH_BETAS : []), "fine-grained-tool-streaming-2025-05-14"];
+  if (!adaptive) betas.push("interleaved-thinking-2025-05-14");
   const headers: Record<string, string> = {
     accept: "application/json",
     "anthropic-dangerous-direct-browser-access": "true",
+    "anthropic-beta": betas.join(","),
   };
 
   if (isOAuth) {
-    headers["anthropic-beta"] = REQUIRED_BETAS.join(",");
     headers["user-agent"] = USER_AGENT;
     headers["x-app"] = "cli";
-  } else {
-    headers["anthropic-beta"] = [
-      "fine-grained-tool-streaming-2025-05-14",
-      "interleaved-thinking-2025-05-14",
-    ].join(",");
   }
 
   if (options?.headers) {
@@ -124,7 +127,8 @@ export function streamAnthropicOAuth(
       const apiKey = options?.apiKey ?? "";
       const { apiKeyIsOAuth, headerOAuthToken, isOAuth, missingOAuthCredential } =
         getAnthropicAuthMode(apiKey, options?.headers);
-      const defaultHeaders = makeDefaultHeaders(isOAuth, options);
+      const adaptive = (model as Model<"anthropic-messages">).compat?.forceAdaptiveThinking === true;
+      const defaultHeaders = makeDefaultHeaders(isOAuth, adaptive, options);
 
       if (missingOAuthCredential) {
         throw new Error("Anthropic OAuth credential missing or invalid. Run '/login anthropic' to re-authenticate.");
@@ -149,7 +153,7 @@ export function streamAnthropicOAuth(
 
       const { messages } = context;
       const tools = getCurrentTools(messages);
-      const params: MessageCreateParamsStreaming = {
+      const params: StreamRequest = {
         model: model.id,
         messages: convertPiMessagesToAnthropic(
           messages.filter((message) => message.role !== "system"),
@@ -163,7 +167,19 @@ export function streamAnthropicOAuth(
       if (system) params.system = system as never;
       if (tools.length) params.tools = convertPiToolsToAnthropic(tools, isOAuth);
 
-      if (options?.reasoning && model.reasoning && maxTokens > 1) {
+      if (adaptive && model.reasoning) {
+        const level = options?.reasoning && maxTokens > 1
+          ? clampThinkingLevel(model, options.reasoning)
+          : "off";
+        if (level !== "off") {
+          params.thinking = { type: "adaptive", display: "summarized" };
+          params.output_config = {
+            effort: model.thinkingLevelMap?.[level] ?? (level === "minimal" ? "low" : level),
+          };
+        } else if (model.thinkingLevelMap?.off !== null) {
+          params.thinking = { type: "disabled" };
+        }
+      } else if (options?.reasoning && model.reasoning && maxTokens > 1) {
         const defaultBudgets: Record<string, number> = {
           minimal: 1024,
           low: 4096,
@@ -184,7 +200,7 @@ export function streamAnthropicOAuth(
         };
       }
 
-      const anthropicStream = client.messages.stream(params, {
+      const anthropicStream = client.messages.stream(params as MessageCreateParamsStreaming, {
         signal: options?.signal,
       });
       stream.push({ type: "start", partial: output });

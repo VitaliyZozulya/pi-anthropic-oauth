@@ -1,7 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { MessageCreateParamsStreaming } from "@anthropic-ai/sdk/resources/messages.js";
-import { normalizeContext, type Message, type Model } from "@earendil-works/pi-ai";
+import { normalizeContext, type Message, type Model, type SimpleStreamOptions } from "@earendil-works/pi-ai";
+import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import { getAnthropicAuthMode, streamAnthropicOAuth } from "./stream.ts";
 
 describe("T-121: Anthropic stream auth mode", () => {
@@ -55,6 +56,61 @@ describe("T-121: Anthropic stream auth mode", () => {
     assert.equal(mode.isOAuth, true);
     assert.equal(mode.missingOAuthCredential, false);
   });
+});
+
+it("serializes catalog-aware thinking without changing OAuth or legacy budgets", async (t) => {
+  const requests: { body: Record<string, unknown>; headers: Headers }[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    requests.push({ body, headers: new Headers(init.headers) });
+    const start = { type: "message_start", message: {
+      id: "msg_test", type: "message", role: "assistant", model: body.model, content: [],
+      stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 },
+    } };
+    return new Response(`event: message_start\ndata: ${JSON.stringify(start)}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n`, {
+      headers: { "content-type": "text/event-stream" },
+    });
+  });
+
+  const context = normalizeContext({ messages: [{ role: "user", content: "Test", timestamp: 0 }] });
+  const cases: {
+    model: string;
+    reasoning?: SimpleStreamOptions["reasoning"];
+    thinking?: unknown;
+    effort?: string;
+  }[] = [
+    { model: "claude-opus-4-8", reasoning: "medium", effort: "medium" },
+    { model: "claude-opus-4-8", reasoning: "minimal", effort: "low" },
+    { model: "claude-opus-4-6", reasoning: "xhigh", effort: "max" },
+    { model: "claude-opus-5-5", reasoning: "minimal", effort: "low" },
+    { model: "claude-fable-5", reasoning: "xhigh", effort: "xhigh" },
+    { model: "claude-fable-5-2", reasoning: "max", effort: "max" },
+    { model: "claude-opus-4-8", thinking: { type: "disabled" } },
+    { model: "claude-fable-5" }, // Pi's catalog marks off unsupported.
+    { model: "claude-sonnet-4-5", reasoning: "medium", thinking: { type: "enabled", budget_tokens: 2047 } },
+    { model: "claude-sonnet-4-5" },
+  ];
+
+  for (const { model: id, reasoning, thinking, effort } of cases) {
+    const model = { ...getBuiltinModel("anthropic", id)!, baseUrl: "https://anthropic.invalid" };
+    const response = await streamAnthropicOAuth(model, context, {
+      apiKey: "ANTHROPIC_MAX_API_KEY",
+      headers: { Authorization: "Bearer sk-ant-oat-test-rotated" },
+      reasoning, thinkingBudgets: { medium: 4096 }, maxTokens: 2048,
+    }).result();
+    assert.equal(response.stopReason, "stop", response.errorMessage);
+    assert.equal(response.provider, "anthropic");
+    assert.equal(response.api, "anthropic-messages");
+    const { body, headers } = requests.pop()!;
+    assert.equal(body.model, id);
+    assert.equal(body.max_tokens, 2048);
+    assert.deepEqual(body.thinking, effort ? { type: "adaptive", display: "summarized" } : thinking, id);
+    assert.deepEqual(body.output_config, effort ? { effort } : undefined, id);
+    assert.equal(headers.get("authorization"), "Bearer sk-ant-oat-test-rotated");
+    const betas = headers.get("anthropic-beta")!.split(",");
+    assert.ok(betas.includes("oauth-2025-04-20"));
+    assert.equal(betas.includes("interleaved-thinking-2025-05-14"), id === "claude-sonnet-4-5");
+  }
 });
 
 it("replays Pi 1.6 prompt and tool state before and after a tool result", async (t) => {
