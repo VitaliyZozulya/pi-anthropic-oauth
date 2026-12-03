@@ -215,3 +215,40 @@ it("replays Pi 1.6 prompt and tool state before and after a tool result", async 
     }] },
   ]);
 });
+
+it("reports failed Anthropic stop reasons as terminal errors with explanations", async (t) => {
+  const model = { ...getBuiltinModel("anthropic", "claude-opus-5-5")!, baseUrl: "https://anthropic.invalid" };
+  const context = normalizeContext({ messages: [{ role: "user", content: "Test", timestamp: 0 }] });
+  for (const [stopReason, explanation, expected] of [
+    ["refusal", "Provider explanation", "Provider explanation"],
+    ["refusal", undefined, "The model refused to complete the request"],
+    ["sensitive", undefined, "Provider stopped with: sensitive"],
+    ["new_stop", undefined, "Unhandled stop reason: new_stop"],
+  ] as const) {
+    await t.test(`${stopReason}: ${expected}`, async (sub) => {
+      sub.mock.method(globalThis, "fetch", async () => {
+        const events = [
+          { type: "message_start", message: {
+            id: "msg_test", type: "message", role: "assistant", model: model.id, content: [],
+            stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 0 },
+          } },
+          { type: "message_delta", delta: {
+            stop_reason: stopReason, stop_sequence: null,
+            ...(explanation ? { stop_details: { explanation } } : {}),
+          }, usage: { output_tokens: 1 } },
+          { type: "message_stop" },
+        ];
+        return new Response(events.map((ev) => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join(""), {
+          headers: { "content-type": "text/event-stream" },
+        });
+      });
+      const stream = streamAnthropicOAuth(model, context, { apiKey: "sk-ant-oat-test" });
+      let terminalType: string | undefined;
+      for await (const event of stream) terminalType = event.type;
+      const result = await stream.result();
+      assert.equal(result.stopReason, "error");
+      assert.equal(result.errorMessage, expected);
+      assert.equal(terminalType, "error");
+    });
+  }
+});

@@ -34,18 +34,28 @@ type StreamRequest = Omit<MessageCreateParamsStreaming, "thinking"> & {
   output_config?: { effort: string };
 };
 
-function mapStopReason(reason: string | null | undefined): StopReason {
+function mapStopReason(
+  reason: string | null | undefined,
+  stopDetails?: { explanation?: string | null } | null,
+): { stopReason: StopReason; errorMessage?: string } {
   switch (reason) {
     case "end_turn":
     case "pause_turn":
     case "stop_sequence":
-      return "stop";
+      return { stopReason: "stop" };
     case "max_tokens":
-      return "length";
+      return { stopReason: "length" };
     case "tool_use":
-      return "toolUse";
+      return { stopReason: "toolUse" };
+    case "refusal":
+      return {
+        stopReason: "error",
+        errorMessage: stopDetails?.explanation || "The model refused to complete the request",
+      };
+    case "sensitive":
+      return { stopReason: "error", errorMessage: "Provider stopped with: sensitive" };
     default:
-      return "error";
+      return { stopReason: "error", errorMessage: `Unhandled stop reason: ${reason}` };
   }
 }
 
@@ -364,7 +374,10 @@ export function streamAnthropicOAuth(
         }
 
         if (event.type === "message_delta") {
-          output.stopReason = mapStopReason(event.delta.stop_reason);
+          const stopDetails = (event.delta as { stop_details?: { explanation?: string | null } }).stop_details;
+          const stop = mapStopReason(event.delta.stop_reason, stopDetails);
+          output.stopReason = stop.stopReason;
+          output.errorMessage = stop.errorMessage;
           output.usage.input =
             (event.usage as { input_tokens?: number }).input_tokens ||
             output.usage.input;
@@ -387,6 +400,7 @@ export function streamAnthropicOAuth(
       }
 
       if (options?.signal?.aborted) throw new Error("Request aborted");
+      if (output.stopReason === "error") throw new Error(output.errorMessage);
       stream.push({
         type: "done",
         reason: output.stopReason as "stop" | "length" | "toolUse",
